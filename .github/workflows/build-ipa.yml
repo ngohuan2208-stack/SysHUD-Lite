@@ -85,10 +85,12 @@ jobs:
             Zero-dependency iOS hardware & system monitor overlay using Picture-in-Picture (`AVPictureInPictureController` + `AVSampleBufferDisplayLayer`).
 
             ### Highlights
-            - **iOS 16+** · Swift 5.9 · SwiftUI
-            - **Anti-Jetsam (< 15 MB target)**: direct CoreGraphics rendering into reusable `CVPixelBufferPool` (`320×110` Wide / `200×140` Compact), wrapped in `autoreleasepool`
-            - **Live metrics**: Jetsam RAM headroom + self `phys_footprint`, Thermal State & Low Power Mode, Network RX/TX (`en0`/`pdp_ip0`/`utun*`) with 16-sample sparkline, TCP Ping (`NWConnection`), Battery
-            - **Unsigned IPA** (`CODE_SIGNING_ALLOWED=NO`) — ready for sideloading (AltStore / SideStore / Sideloadly / TrollStore)
+            - **iOS 16+** · Swift 5.9 · SwiftUI · Zero external dependencies
+            - **Biểu đồ 4 ô (`320×160`)**: CPU %, RAM %, Network RX/TX, TCP Ping — mỗi ô có sparkline 16 mẫu + thanh tiến trình
+            - **Đo RAM chuẩn nhất**: `host_statistics64` (App + Wired + Compressed / Total RAM) + Jetsam headroom (`os_proc_available_memory`) + Self RAM (`phys_footprint`)
+            - **Đo CPU thực tế**: `host_processor_info` (`SYS`) kèm fallback tự động `task_threads` (`APP`) cho máy chưa jailbreak
+            - **Hình nền PiP tĩnh & động**: `Obsidian`, `Aurora`, `Cyber Grid`, `Pulse Radar`, `Sunset Neon` + chọn **ảnh nền riêng (`PhotosPicker`)** tự nén ≤ 360px
+            - **Unsigned IPA** (`CODE_SIGNING_ALLOWED=NO`) — cài trực tiếp qua AltStore / SideStore / Sideloadly / TrollStore
 
             **Credit:** BY WIOOS28 / Huân Ngô
           files: SysHUDLite-unsigned.ipa

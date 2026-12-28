@@ -9,6 +9,7 @@ import AVFoundation
 import AVKit
 import CoreMedia
 import Foundation
+import ImageIO
 import UIKit
 
 /// Manages AVPictureInPictureController, AVSampleBufferDisplayLayer frame scheduling,
@@ -19,6 +20,7 @@ final class PiPManager: NSObject, ObservableObject {
     @Published private(set) var isPiPSupported: Bool = AVPictureInPictureController.isPictureInPictureSupported()
     @Published private(set) var latestMetrics: HUDMetrics = .empty
     @Published private(set) var statusMessage: String?
+    @Published private(set) var hasCustomBackground: Bool = false
 
     private weak var displayLayer: AVSampleBufferDisplayLayer?
     private var pipController: AVPictureInPictureController?
@@ -48,6 +50,7 @@ final class PiPManager: NSObject, ObservableObject {
         self.currentConfig = initialConfig
         super.init()
         collector.enableBatteryMonitoring()
+        loadSavedCustomBackground()
         registerNotifications()
         startRenderLoop()
     }
@@ -192,6 +195,82 @@ final class PiPManager: NSObject, ObservableObject {
         statusMessage = nil
         pipController?.stopPictureInPicture()
         stopAudioKeepAlive()
+    }
+
+    // MARK: - Custom Background Photo (ImageIO Downscaled ≤ 360px)
+
+    private static var customBackgroundURL: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent("hud_custom_bg.jpg")
+    }
+
+    /// Downscales user-selected image data directly via ImageIO so a 48MP photo never spikes RAM.
+    func setCustomBackgroundImage(data: Data) {
+        renderQueue.async { [weak self] in
+            guard let self,
+                  let thumb = Self.downscaleCGImage(from: data, maxDimension: 360) else {
+                return
+            }
+
+            self.renderer.setCustomBackground(cgImage: thumb)
+
+            // Persist lightweight JPEG thumbnail to Application Support.
+            if let url = Self.customBackgroundURL {
+                try? FileManager.default.createDirectory(
+                    at: url.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                let uiImage = UIImage(cgImage: thumb)
+                if let jpegData = uiImage.jpegData(compressionQuality: 0.82) {
+                    try? jpegData.write(to: url, options: .atomic)
+                }
+            }
+
+            DispatchQueue.main.async {
+                self.hasCustomBackground = true
+                self.renderOneFrameNow()
+            }
+        }
+    }
+
+    func clearCustomBackgroundImage() {
+        renderQueue.async { [weak self] in
+            guard let self else { return }
+            self.renderer.setCustomBackground(cgImage: nil)
+            if let url = Self.customBackgroundURL {
+                try? FileManager.default.removeItem(at: url)
+            }
+            DispatchQueue.main.async {
+                self.hasCustomBackground = false
+                self.renderOneFrameNow()
+            }
+        }
+    }
+
+    private func loadSavedCustomBackground() {
+        guard let url = Self.customBackgroundURL,
+              let data = try? Data(contentsOf: url),
+              let thumb = Self.downscaleCGImage(from: data, maxDimension: 360) else {
+            return
+        }
+        renderer.setCustomBackground(cgImage: thumb)
+        hasCustomBackground = true
+    }
+
+    private static func downscaleCGImage(from data: Data, maxDimension: CGFloat) -> CGImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+            return nil
+        }
+
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxDimension
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
     }
 
     // MARK: - Low-Frequency Render Loop (DispatchSourceTimer)

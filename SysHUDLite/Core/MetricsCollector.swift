@@ -48,6 +48,13 @@ enum ThermalLevel: Int, Sendable {
     }
 }
 
+/// Indicates whether CPU % comes from full system ticks or sandboxed app threads.
+enum CPUSource: String, Sendable {
+    case system = "SYS"
+    case app = "APP"
+    case unavailable = "--"
+}
+
 /// Fixed 16-sample numeric ring buffer (zero allocations after init).
 struct SparklineBuffer16: Sendable {
     static let capacity = 16
@@ -57,7 +64,7 @@ struct SparklineBuffer16: Sendable {
 
     mutating func push(_ value: Float) {
         storage[writeIndex] = max(0, value)
-        writeIndex = (writeIndex + 1) & 15 // fast modulo 16
+        writeIndex = (writeIndex + 1) & 15
         if count < Self.capacity {
             count += 1
         }
@@ -82,24 +89,46 @@ struct SparklineBuffer16: Sendable {
 
 /// Compact value-type snapshot of live system metrics.
 struct HUDMetrics: Sendable {
-    var availableRAMMB: Double = 0
-    var appFootprintMB: Double = 0
+    // CPU
+    var cpuPercent: Double = 0
+    var cpuCores: Int = ProcessInfo.processInfo.activeProcessorCount
+    var cpuSource: CPUSource = .unavailable
+
+    // Accurate RAM (host_statistics64 + physicalMemory + Jetsam headroom)
+    var totalRAMMB: Double = 0
+    var usedRAMMB: Double = 0
+    var usedRAMPercent: Double = 0
+    var wiredRAMMB: Double = 0
+    var compressedRAMMB: Double = 0
+    var availableRAMMB: Double = 0 // os_proc_available_memory() Jetsam headroom
+    var appFootprintMB: Double = 0 // task_vm_info.phys_footprint
+
+    // Thermal & Power
     var thermalState: ThermalLevel = .nominal
     var isLowPowerMode: Bool = false
+
+    // Network
     var rxBytesPerSec: Double = 0
     var txBytesPerSec: Double = 0
-    /// nil = measuring / disabled, -1 = timeout / error, >= 0 = RTT in ms
+
+    // TCP Ping: nil = measuring / disabled, -1 = timeout / error, >= 0 = RTT in ms
     var pingMS: Int? = nil
-    /// nil = unavailable (e.g. Simulator)
+
+    // Battery: nil = unavailable (e.g. Simulator)
     var batteryPercent: Int? = nil
     var batteryState: UIDevice.BatteryState = .unknown
-    /// Fixed 16-sample ring buffer for total network throughput (KB/s) sparkline.
+
+    // Fixed 16-sample sparklines for the 4-tile grid
+    var cpuSparkline = SparklineBuffer16()
+    var ramSparkline = SparklineBuffer16()
     var netSparkline = SparklineBuffer16()
+    var pingSparkline = SparklineBuffer16()
+
     var timestamp: CFTimeInterval = 0
 
     static let empty = HUDMetrics()
 
-    /// Formats bytes/sec compactly as B/s, KB/s, or MB/s.
+    /// Formats bytes/sec compactly as B/s, K/s, or M/s.
     static func formatBytesPerSec(_ bytesPerSec: Double) -> String {
         let clamped = max(0, bytesPerSec)
         if clamped < 1_024 {
@@ -111,6 +140,15 @@ struct HUDMetrics: Sendable {
             let mb = clamped / 1_048_576.0
             return mb >= 100 ? String(format: "%.0fM/s", mb) : String(format: "%.1fM/s", mb)
         }
+    }
+
+    /// Formats MB cleanly as "3.4G" or "812M".
+    static func formatMemoryShort(_ mb: Double) -> String {
+        guard mb > 0 else { return "--" }
+        if mb >= 1_024 {
+            return String(format: "%.1fG", mb / 1_024.0)
+        }
+        return String(format: "%.0fM", mb)
     }
 
     var isCharging: Bool {
@@ -125,10 +163,29 @@ final class MetricsCollector {
         var tx: UInt32
     }
 
+    private struct CPUTickSnapshot {
+        var user: UInt64
+        var system: UInt64
+        var idle: UInt64
+        var nice: UInt64
+
+        var total: UInt64 { user &+ system &+ idle &+ nice }
+        var active: UInt64 { user &+ system &+ nice }
+    }
+
     private let stateLock = NSLock()
     private var previousCounters: [String: InterfaceCounters] = [:]
     private var lastNetSampleTime: CFTimeInterval = 0
-    private var sparkline = SparklineBuffer16()
+
+    private var previousCPUTicks: CPUTickSnapshot?
+    private var cachedPageSize: UInt64 = 16_384
+    private let totalPhysicalRAMMB: Double
+
+    // Fixed 16-sample ring buffers
+    private var cpuSparkline = SparklineBuffer16()
+    private var ramSparkline = SparklineBuffer16()
+    private var netSparkline = SparklineBuffer16()
+    private var pingSparkline = SparklineBuffer16()
 
     // Battery cache updated on main thread to avoid UIKit off-main warnings.
     private var cachedBatteryPercent: Int?
@@ -141,11 +198,18 @@ final class MetricsCollector {
     private var isPingInFlight = false
     private var latestPingMS: Int?
     private var lastPingStartTime: CFTimeInterval = 0
+    private var lastRecordedPingTime: CFTimeInterval = 0
+    private var lastPingResultTime: CFTimeInterval = 0
 
     private static let pingTimeoutSeconds: TimeInterval = 2.0
     private static let bytesPerMB: Double = 1_048_576.0
 
     init() {
+        self.totalPhysicalRAMMB = Double(ProcessInfo.processInfo.physicalMemory) / Self.bytesPerMB
+        var pageSize: vm_size_t = 0
+        if host_page_size(mach_host_self(), &pageSize) == KERN_SUCCESS && pageSize > 0 {
+            self.cachedPageSize = UInt64(pageSize)
+        }
         refreshBatteryOnMain()
     }
 
@@ -169,13 +233,37 @@ final class MetricsCollector {
     /// Samples all enabled metrics. Safe to call from a background utility queue.
     func collect(config: HUDRenderConfig) -> HUDMetrics {
         let now = CACurrentMediaTime()
-        var metrics = HUDMetrics(timestamp: now)
+        var metrics = HUDMetrics(
+            totalRAMMB: totalPhysicalRAMMB,
+            timestamp: now
+        )
 
-        // App's own phys_footprint is always sampled so the UI self-footprint readout stays live.
+        // App's own phys_footprint is always sampled for the self-footprint badge.
         metrics.appFootprintMB = Self.readAppPhysFootprintMB()
 
+        if config.showCPU {
+            let (percent, source) = sampleCPUUsage()
+            metrics.cpuPercent = percent
+            metrics.cpuSource = source
+
+            stateLock.lock()
+            cpuSparkline.push(Float(percent))
+            metrics.cpuSparkline = cpuSparkline
+            stateLock.unlock()
+        }
+
         if config.showRAM {
+            let ram = readAccurateRAM()
+            metrics.usedRAMMB = ram.usedMB
+            metrics.usedRAMPercent = ram.usedPercent
+            metrics.wiredRAMMB = ram.wiredMB
+            metrics.compressedRAMMB = ram.compressedMB
             metrics.availableRAMMB = Self.readAvailableMemoryMB()
+
+            stateLock.lock()
+            ramSparkline.push(Float(ram.usedPercent))
+            metrics.ramSparkline = ramSparkline
+            stateLock.unlock()
         }
 
         if config.showThermal {
@@ -191,14 +279,19 @@ final class MetricsCollector {
 
             stateLock.lock()
             let totalKBS = Float((rxRate + txRate) / 1_024.0)
-            sparkline.push(totalKBS)
-            metrics.netSparkline = sparkline
+            netSparkline.push(totalKBS)
+            metrics.netSparkline = netSparkline
             stateLock.unlock()
         }
 
         if config.showPing {
             stateLock.lock()
             metrics.pingMS = latestPingMS
+            if let ping = latestPingMS, ping >= 0, lastPingResultTime > lastRecordedPingTime {
+                pingSparkline.push(Float(ping))
+                lastRecordedPingTime = lastPingResultTime
+            }
+            metrics.pingSparkline = pingSparkline
             stateLock.unlock()
 
             triggerTCPPingIfNeeded(host: config.pingHost, port: config.pingPort, now: now)
@@ -206,6 +299,7 @@ final class MetricsCollector {
             cancelActivePing()
             stateLock.lock()
             latestPingMS = nil
+            metrics.pingSparkline = pingSparkline
             stateLock.unlock()
         }
 
@@ -218,6 +312,49 @@ final class MetricsCollector {
         }
 
         return metrics
+    }
+
+    // MARK: - Accurate RAM (host_statistics64 + Jetsam + task_vm_info)
+
+    private func readAccurateRAM() -> (usedMB: Double, usedPercent: Double, wiredMB: Double, compressedMB: Double) {
+        var vmStats = vm_statistics64()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size
+        )
+
+        let kr = withUnsafeMutablePointer(to: &vmStats) { statsPtr in
+            statsPtr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &count)
+            }
+        }
+
+        guard kr == KERN_SUCCESS else {
+            // Fallback using Jetsam headroom vs total RAM if host_statistics64 fails.
+            let avail = Self.readAvailableMemoryMB()
+            let used = max(0, totalPhysicalRAMMB - avail)
+            let pct = totalPhysicalRAMMB > 0 ? min(100, (used / totalPhysicalRAMMB) * 100.0) : 0
+            return (used, pct, 0, 0)
+        }
+
+        let pageSize = cachedPageSize
+        let internalPages = UInt64(vmStats.internal_page_count)
+        let purgeablePages = UInt64(vmStats.purgeable_count)
+        let anonPages = internalPages >= purgeablePages ? (internalPages - purgeablePages) : 0
+        let wiredPages = UInt64(vmStats.wire_count)
+        let compressedPages = UInt64(vmStats.compressor_page_count)
+
+        // Matches Apple Activity Monitor / Xcode memory accounting:
+        // App Memory (internal - purgeable) + Wired + Compressed.
+        let usedBytes = (anonPages &+ wiredPages &+ compressedPages) &* pageSize
+        let wiredBytes = wiredPages &* pageSize
+        let compressedBytes = compressedPages &* pageSize
+
+        let usedMB = Double(usedBytes) / Self.bytesPerMB
+        let wiredMB = Double(wiredBytes) / Self.bytesPerMB
+        let compressedMB = Double(compressedBytes) / Self.bytesPerMB
+        let pct = totalPhysicalRAMMB > 0 ? min(100.0, max(0.0, (usedMB / totalPhysicalRAMMB) * 100.0)) : 0
+
+        return (usedMB, pct, wiredMB, compressedMB)
     }
 
     /// Reads Jetsam headroom remaining before iOS terminates the process.
@@ -243,6 +380,109 @@ final class MetricsCollector {
         return Double(info.phys_footprint) / bytesPerMB
     }
 
+    // MARK: - CPU Usage (host_processor_info with sandboxed task_threads fallback)
+
+    private func sampleCPUUsage() -> (percent: Double, source: CPUSource) {
+        if let sysPercent = readSystemCPUPercent() {
+            return (sysPercent, .system)
+        }
+        if let appPercent = readAppCPUPercent() {
+            return (appPercent, .app)
+        }
+        return (0, .unavailable)
+    }
+
+    private func readSystemCPUPercent() -> Double? {
+        var numCPUs: natural_t = 0
+        var cpuInfo: processor_info_array_t?
+        var numCPUInfo: mach_msg_type_number_t = 0
+
+        let kr = host_processor_info(
+            mach_host_self(),
+            PROCESSOR_CPU_LOAD_INFO,
+            &numCPUs,
+            &cpuInfo,
+            &numCPUInfo
+        )
+
+        guard kr == KERN_SUCCESS, let info = cpuInfo, numCPUs > 0 else {
+            return nil
+        }
+
+        // Always release the Mach VM buffer allocated by host_processor_info.
+        defer {
+            let size = vm_size_t(numCPUInfo) * vm_size_t(MemoryLayout<integer_t>.stride)
+            vm_deallocate(mach_task_self_, vm_address_t(bitPattern: info), size)
+        }
+
+        var user: UInt64 = 0
+        var system: UInt64 = 0
+        var idle: UInt64 = 0
+        var nice: UInt64 = 0
+
+        let cpuCount = Int(numCPUs)
+        let stateCount = Int(CPU_STATE_MAX)
+        for i in 0..<cpuCount {
+            let base = i * stateCount
+            user &+= UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_USER)]))
+            system &+= UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_SYSTEM)]))
+            idle &+= UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_IDLE)]))
+            nice &+= UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_NICE)]))
+        }
+
+        let current = CPUTickSnapshot(user: user, system: system, idle: idle, nice: nice)
+
+        stateLock.lock()
+        let prev = previousCPUTicks
+        previousCPUTicks = current
+        stateLock.unlock()
+
+        guard let previous = prev else { return 0 }
+
+        let totalDelta = current.total &- previous.total
+        guard totalDelta > 0 else { return 0 }
+        let activeDelta = current.active &- previous.active
+
+        return min(100.0, max(0.0, (Double(activeDelta) / Double(totalDelta)) * 100.0))
+    }
+
+    /// Fallback for sandboxed iOS devices where host_processor_info is blocked.
+    private func readAppCPUPercent() -> Double? {
+        var threadList: thread_act_array_t?
+        var threadCount: mach_msg_type_number_t = 0
+
+        let kr = task_threads(mach_task_self_, &threadList, &threadCount)
+        guard kr == KERN_SUCCESS, let threads = threadList else { return nil }
+
+        defer {
+            let count = Int(threadCount)
+            for i in 0..<count {
+                mach_port_deallocate(mach_task_self_, threads[i])
+            }
+            let size = vm_size_t(threadCount) * vm_size_t(MemoryLayout<thread_t>.stride)
+            vm_deallocate(mach_task_self_, vm_address_t(bitPattern: threads), size)
+        }
+
+        var totalUsage: Double = 0
+        var info = thread_basic_info()
+        let baseCount = mach_msg_type_number_t(THREAD_INFO_MAX)
+
+        for i in 0..<Int(threadCount) {
+            var infoCount = baseCount
+            let tkr = withUnsafeMutablePointer(to: &info) { ptr in
+                ptr.withMemoryRebound(to: integer_t.self, capacity: Int(infoCount)) { intPtr in
+                    thread_info(threads[i], thread_flavor_t(THREAD_BASIC_INFO), intPtr, &infoCount)
+                }
+            }
+            guard tkr == KERN_SUCCESS else { continue }
+            if (info.flags & TH_FLAGS_IDLE) == 0 {
+                totalUsage += (Double(info.cpu_usage) / Double(TH_USAGE_SCALE)) * 100.0
+            }
+        }
+
+        return min(100.0, max(0.0, totalUsage))
+    }
+
     // MARK: - Network Byte Deltas (getifaddrs)
 
     private func sampleNetworkRates(now: CFTimeInterval) -> (rx: Double, tx: Double) {
@@ -250,7 +490,6 @@ final class MetricsCollector {
         guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else {
             return (0, 0)
         }
-        // Always release the C linked list allocated by getifaddrs.
         defer { freeifaddrs(ifaddr) }
 
         var currentCounters: [String: InterfaceCounters] = [:]
@@ -270,7 +509,6 @@ final class MetricsCollector {
             guard Self.isTrackedInterface(name) else { continue }
 
             let data = dataPtr.assumingMemoryBound(to: if_data.self).pointee
-            // Sum if multiple AF_LINK entries share a name (rare, safe guard).
             if let existing = currentCounters[name] {
                 currentCounters[name] = InterfaceCounters(
                     rx: existing.rx &+ data.ifi_ibytes,
@@ -299,7 +537,6 @@ final class MetricsCollector {
 
         for (name, current) in currentCounters {
             guard let prev = previousCounters[name] else { continue }
-            // Wrapping UInt32 subtraction handles Darwin 32-bit counter rollover cleanly.
             deltaRX += UInt64(current.rx &- prev.rx)
             deltaTX += UInt64(current.tx &- prev.tx)
         }
@@ -321,7 +558,7 @@ final class MetricsCollector {
             guard let self else { return }
             guard !self.isPingInFlight else { return }
 
-            // Avoid probing more often than once per second even at 2 fps.
+            // Avoid probing more often than once per second even at 2–4 fps.
             if now - self.lastPingStartTime < 0.95 && self.lastPingStartTime > 0 {
                 return
             }
@@ -351,7 +588,6 @@ final class MetricsCollector {
                 self.activeTimeoutWorkItem?.cancel()
                 self.activeTimeoutWorkItem = nil
 
-                // Immediately tear down the socket so file descriptors never leak.
                 self.activeConnection?.stateUpdateHandler = nil
                 self.activeConnection?.cancel()
                 self.activeConnection = nil
@@ -398,6 +634,7 @@ final class MetricsCollector {
     private func storePingResult(_ rttMS: Int) {
         stateLock.lock()
         latestPingMS = rttMS
+        lastPingResultTime = CACurrentMediaTime()
         stateLock.unlock()
     }
 
