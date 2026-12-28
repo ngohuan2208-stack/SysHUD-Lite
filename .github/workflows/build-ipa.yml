@@ -3,12 +3,13 @@ name: Build Unsigned IPA
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-ipa:
@@ -72,3 +73,24 @@ jobs:
           path: SysHUDLite-unsigned.ipa
           if-no-files-found: error
           retention-days: 30
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: SysHUD Lite ${{ github.ref_name }}
+          body: |
+            ## SysHUD Lite ${{ github.ref_name }} (Unsigned IPA)
+
+            Zero-dependency iOS hardware & system monitor overlay using Picture-in-Picture (`AVPictureInPictureController` + `AVSampleBufferDisplayLayer`).
+
+            ### Highlights
+            - **iOS 16+** · Swift 5.9 · SwiftUI
+            - **Anti-Jetsam (< 15 MB target)**: direct CoreGraphics rendering into reusable `CVPixelBufferPool` (`320×110` Wide / `200×140` Compact), wrapped in `autoreleasepool`
+            - **Live metrics**: Jetsam RAM headroom + self `phys_footprint`, Thermal State & Low Power Mode, Network RX/TX (`en0`/`pdp_ip0`/`utun*`) with 16-sample sparkline, TCP Ping (`NWConnection`), Battery
+            - **Unsigned IPA** (`CODE_SIGNING_ALLOWED=NO`) — ready for sideloading (AltStore / SideStore / Sideloadly / TrollStore)
+
+            **Credit:** BY WIOOS28 / Huân Ngô
+          files: SysHUDLite-unsigned.ipa
+          draft: false
+          prerelease: false
